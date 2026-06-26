@@ -14,7 +14,13 @@ import redis
 import tiktoken
 from anthropic import Anthropic
 
-from app.config import CLAUDE_API_KEY, LOG_LEVEL, REDIS_URL
+from app.config import (
+    ANTHROPIC_MAX_RETRIES,
+    ANTHROPIC_TIMEOUT_SECONDS,
+    CLAUDE_API_KEY,
+    LOG_LEVEL,
+    REDIS_URL,
+)
 
 # ----------------------------------------------------------------------------
 # Logging
@@ -48,7 +54,15 @@ except Exception as exc:  # noqa: BLE001 - want broad catch at startup
 
 anthropic_client: Optional[Anthropic]
 try:
-    anthropic_client = Anthropic(api_key=CLAUDE_API_KEY) if CLAUDE_API_KEY else None
+    anthropic_client = (
+        Anthropic(
+            api_key=CLAUDE_API_KEY,
+            timeout=ANTHROPIC_TIMEOUT_SECONDS,
+            max_retries=ANTHROPIC_MAX_RETRIES,
+        )
+        if CLAUDE_API_KEY
+        else None
+    )
     if anthropic_client:
         logger.info("Anthropic client initialized")
     else:

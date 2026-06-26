@@ -42,9 +42,18 @@ def log_request_metrics(
     routing_strategy: str,
     status: str = "success",
     error: Optional[str] = None,
+    cost: Optional[dict] = None,
 ) -> None:
-    """Update Redis aggregates and append to the recent-requests list."""
-    cost = estimate_cost(input_tokens, output_tokens, model)
+    """Update Redis aggregates and append to the recent-requests list.
+
+    ``cost`` lets the caller supply the authoritative cost breakdown (e.g. $0
+    for a local Ollama fallback). When omitted we estimate from the model name
+    — but that path can't price providers absent from MODEL_PRICING, so callers
+    that already know the real cost should pass it to keep the response body and
+    the /metrics aggregate in lockstep.
+    """
+    if cost is None:
+        cost = estimate_cost(input_tokens, output_tokens, model)
     record = {
         "request_id": request_id,
         "client": client,

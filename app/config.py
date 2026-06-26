@@ -19,6 +19,26 @@ REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379")
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development")
 
+# Bound the Anthropic SDK's own request timeout/retries. The default SDK
+# timeout (~10 min) is far too long for a gateway: a single hung upstream
+# call would tie up a worker. We let the circuit breaker / failover layer
+# own retry policy, so disable the SDK's internal retries.
+ANTHROPIC_TIMEOUT_SECONDS: float = float(os.getenv("ANTHROPIC_TIMEOUT_SECONDS", "30"))
+ANTHROPIC_MAX_RETRIES: int = int(os.getenv("ANTHROPIC_MAX_RETRIES", "0"))
+
+
+# ----------------------------------------------------------------------------
+# Gateway authentication
+# Comma-separated list of accepted bearer API keys. When empty, auth is
+# DISABLED (open gateway) — convenient for local dev, but production
+# deployments fronting a paid API MUST set this. Keys are compared in
+# constant time (see app.auth).
+# ----------------------------------------------------------------------------
+
+GATEWAY_API_KEYS: frozenset[str] = frozenset(
+    k.strip() for k in os.getenv("GATEWAY_API_KEYS", "").split(",") if k.strip()
+)
+
 
 # ----------------------------------------------------------------------------
 # Cache configuration

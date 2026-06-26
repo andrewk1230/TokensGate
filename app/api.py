@@ -21,12 +21,14 @@ from __future__ import annotations
 import time
 import uuid
 from datetime import datetime
+from html import escape
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app import circuit_breaker as cb
 from app import providers as prov
+from app.auth import require_api_key
 from app.cache import (
     compute_cache_key,
     get_cached_response,
@@ -54,7 +56,7 @@ router = APIRouter()
 # ----------------------------------------------------------------------------
 
 @router.get("/health")
-async def health_check() -> dict:
+def health_check() -> dict:
     # Resolve singletons at call time so test monkeypatches on app.deps.* take effect.
     redis_client = deps_mod.redis_client
     anthropic_client = deps_mod.anthropic_client
@@ -83,7 +85,7 @@ async def health_check() -> dict:
 # ----------------------------------------------------------------------------
 
 @router.get("/metrics")
-async def get_metrics() -> dict:
+def get_metrics() -> dict:
     base = get_aggregate_metrics()
     base["circuit_breakers"] = cb.get_all_snapshots(
         [prov.ANTHROPIC_TARGET, prov.OLLAMA_TARGET]
@@ -92,7 +94,7 @@ async def get_metrics() -> dict:
 
 
 @router.get("/metrics/recent")
-async def recent_metrics(limit: int = 20) -> dict:
+def recent_metrics(limit: int = 20) -> dict:
     return {"requests": get_recent_requests(limit)}
 
 
@@ -101,7 +103,7 @@ async def recent_metrics(limit: int = 20) -> dict:
 # ----------------------------------------------------------------------------
 
 @router.get("/dashboard", response_class=HTMLResponse)
-async def dashboard() -> HTMLResponse:
+def dashboard() -> HTMLResponse:
     """Self-contained monitoring dashboard — no external dependencies."""
     redis_client = deps_mod.redis_client
     anthropic_client = deps_mod.anthropic_client
@@ -260,24 +262,35 @@ async def dashboard() -> HTMLResponse:
     if recent:
         rows_html = ""
         for req in recent:
-            cost_obj  = req.get("cost", {})
             cache_hit = bool(req.get("cache_hit", False))
-            status    = req.get("status", "")
+            # `status`, `client`, `model`, `routing_strategy` and `timestamp`
+            # are influenced by client-supplied headers / request body. They
+            # MUST be HTML-escaped before interpolation or a request with
+            # `X-Client-ID: <script>...` / `"model": "<img onerror=...>"` is
+            # stored XSS that fires for anyone viewing this page.
+            status    = str(req.get("status", ""))
             hit_col   = "#3b82f6" if cache_hit else "#9ca3af"
             hit_lbl   = "HIT" if cache_hit else "MISS"
             rt_ms     = req.get("response_time_ms", 0)
             rt_fmt    = f"{float(rt_ms):.1f}ms"
+            ts        = escape(_fmt_time(str(req.get("timestamp", ""))))
+            client_e  = escape(str(req.get("client", "")))
+            model_e   = escape(str(req.get("model", "")))
+            strat_e   = escape(str(req.get("routing_strategy", "")))
+            status_e  = escape(status.upper())
+            in_tok    = int(req.get("input_tokens", 0) or 0)
+            out_tok   = int(req.get("output_tokens", 0) or 0)
             rows_html += (
                 f"<tr>"
-                f'<td style="font-family:monospace">{_fmt_time(req.get("timestamp", ""))}</td>'
-                f'<td>{req.get("client", "")}</td>'
-                f'<td style="font-family:monospace;font-size:0.75rem">{req.get("model", "")}</td>'
-                f'<td>{req.get("routing_strategy", "")}</td>'
-                f'<td style="font-family:monospace;text-align:right">{req.get("input_tokens", 0)}</td>'
-                f'<td style="font-family:monospace;text-align:right">{req.get("output_tokens", 0)}</td>'
+                f'<td style="font-family:monospace">{ts}</td>'
+                f'<td>{client_e}</td>'
+                f'<td style="font-family:monospace;font-size:0.75rem">{model_e}</td>'
+                f'<td>{strat_e}</td>'
+                f'<td style="font-family:monospace;text-align:right">{in_tok}</td>'
+                f'<td style="font-family:monospace;text-align:right">{out_tok}</td>'
                 f'<td style="font-family:monospace;text-align:right">{rt_fmt}</td>'
                 f'<td style="color:{hit_col};font-weight:bold">{hit_lbl}</td>'
-                f'<td style="color:{_status_cell_color(status)};font-weight:bold">{status.upper()}</td>'
+                f'<td style="color:{_status_cell_color(status)};font-weight:bold">{status_e}</td>'
                 f"</tr>"
             )
     else:
@@ -437,7 +450,18 @@ async def dashboard() -> HTMLResponse:
 </body>
 </html>"""
 
-    return HTMLResponse(content=html)
+    # CSP as defense-in-depth: the page is fully self-contained (inline styles,
+    # no scripts), so we can forbid all script execution outright. Even if an
+    # escaping bug slipped through, an injected <script> would not run.
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -445,7 +469,11 @@ async def dashboard() -> HTMLResponse:
 # ----------------------------------------------------------------------------
 
 @router.post("/v1/chat/completions")
-async def chat_completions(payload: ChatCompletionRequest, request: Request):
+def chat_completions(
+    payload: ChatCompletionRequest,
+    request: Request,
+    _auth: None = Depends(require_api_key),
+):
     start_time = time.time()
     request_id = uuid.uuid4().hex[:8]
 
@@ -511,11 +539,17 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
             },
         )
 
+    # Resolve sampling params with explicit None-checks. `temperature or 0.7`
+    # would silently rewrite an intentional temperature=0.0 (deterministic
+    # decoding) to 0.7 — both on the upstream call AND in the cache key.
+    temperature = payload.temperature if payload.temperature is not None else 0.7
+    max_tokens = payload.max_tokens if payload.max_tokens is not None else 1024
+
     # Step 5: cache lookup
     cache_key = compute_cache_key(
         model=target_model,
-        temperature=payload.temperature or 0.7,
-        max_tokens=payload.max_tokens or 1024,
+        temperature=temperature,
+        max_tokens=max_tokens,
         messages=payload.messages,
     )
     cached = get_cached_response(cache_key)
@@ -553,8 +587,8 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
         result = prov.call_with_failover(
             messages=payload.messages,
             model=target_model,
-            max_tokens=payload.max_tokens or 1024,
-            temperature=payload.temperature or 0.7,
+            max_tokens=max_tokens,
+            temperature=temperature,
         )
     except prov.ProviderError as exc:
         response_time_ms = (time.time() - start_time) * 1000
@@ -574,6 +608,9 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
         )
         # Surface CB context in the error response so clients can back off
         # intelligently. 503 reflects "we tried everything, nothing answered."
+        # The raw exception (which can embed internal hostnames / upstream
+        # response bodies) stays in the server log above — clients get a
+        # generic message plus the breaker telemetry.
         cb_state = cb.get_all_snapshots(
             [prov.ANTHROPIC_TARGET, prov.OLLAMA_TARGET]
         )
@@ -582,7 +619,7 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
             content={
                 "error": {
                     "type": "upstream_unavailable",
-                    "message": str(exc),
+                    "message": "All upstream providers are currently unavailable.",
                     "circuit_breakers": cb_state,
                 }
             },
@@ -659,6 +696,9 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
         cache_hit=False,
         routing_strategy=routing.strategy,
         status="success" if not fell_back else "success_fallback",
+        # Pass the cost we already computed (e.g. $0 for Ollama) so the
+        # aggregate doesn't re-price a local fallback at Sonnet rates.
+        cost=cost,
     )
 
     return JSONResponse(
