@@ -27,6 +27,11 @@ services:
       - REDIS_URL=redis://redis:6379
       - LOG_LEVEL=INFO
       - ENVIRONMENT=development
+      # Auth: comma-separated bearer keys. Empty = open gateway (dev only).
+      - GATEWAY_API_KEYS=${GATEWAY_API_KEYS:-}
+      # Anthropic SDK request timeout / internal retries (failover owns retries)
+      - ANTHROPIC_TIMEOUT_SECONDS=${ANTHROPIC_TIMEOUT_SECONDS:-30}
+      - ANTHROPIC_MAX_RETRIES=${ANTHROPIC_MAX_RETRIES:-0}
       # Phase 3: Ollama fallback (host.docker.internal targets the host's
       # Ollama instance from inside the gateway container)
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}

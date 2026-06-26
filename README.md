@@ -16,7 +16,7 @@ git clone https://github.com/andrewk1230/TokensGate.git
 cd TokensGate
 
 # 2. Copy the env template and add your Anthropic key
-cp .env .env.local
+cp .env.example .env.local
 # Open .env.local and set:  CLAUDE_API_KEY=YOUR_API_KEY
 
 # 3. Start everything with Docker Compose
@@ -271,11 +271,33 @@ Aggregated metrics from Redis:
 
 ### `GET /dashboard`
 
-Self-contained HTML monitoring page. Open in any browser — no login required.
+Self-contained HTML monitoring page. Open in any browser.
 
 - Auto-refreshes every 10 seconds
 - Shows system status, circuit breaker state, request metrics, cache performance, token usage, and a live request log
 - Works fully offline (no external fonts, icons, or CDN dependencies)
+- All request-derived values (client id, model, status) are HTML-escaped and the page is served with a strict `Content-Security-Policy` (no script execution)
+
+> ⚠️ The dashboard, `/metrics`, and `/metrics/recent` are **unauthenticated** and expose cost/usage/client data. Restrict them to a trusted network (reverse proxy, firewall, or VPN) in production — see [Authentication](#authentication).
+
+---
+
+## Authentication
+
+The gateway fronts a **paid** upstream API, so an unauthenticated deployment is an open relay for your Anthropic credits.
+
+- Set `GATEWAY_API_KEYS` to a comma-separated list of accepted keys. Each request to `POST /v1/chat/completions` must then send `Authorization: Bearer <key>`. Keys are compared in constant time; a missing/invalid key returns `401`.
+- When `GATEWAY_API_KEYS` is **empty** (the default), auth is **disabled** — convenient for local dev, but **production deployments MUST set it**.
+- The `Authorization` header is also used for per-client rate-limit bucketing (the token is hashed, never logged or displayed in cleartext).
+- The read-only `/dashboard`, `/metrics`, and `/metrics/recent` endpoints are **not** gated by `GATEWAY_API_KEYS`; put them behind a network boundary instead.
+
+```bash
+# Example: protected gateway call
+curl -X POST http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $MY_GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"hi"}]}'
+```
 
 ---
 
@@ -320,7 +342,7 @@ docker-compose down && docker-compose up
 # Install all dependencies (Python 3.9+ required)
 pip install -r requirements.txt
 
-# Run the full test suite (63 tests, no real Redis or API key needed)
+# Run the full test suite (70 tests, no real Redis or API key needed)
 pytest tests/ -v
 
 # Run a single file
@@ -336,9 +358,12 @@ pytest tests/test_api.py -v
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `CLAUDE_API_KEY` | ✓ Yes | — | Anthropic API key |
+| `GATEWAY_API_KEYS` | Prod | _(empty)_ | Comma-separated bearer keys required on `/v1/chat/completions`. Empty = **open gateway** (dev only). See [Authentication](#authentication). |
 | `REDIS_URL` | No | `redis://localhost:6379` | Redis connection URL |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity (DEBUG / INFO / WARNING / ERROR) |
 | `ENVIRONMENT` | No | `development` | Shown as a badge on the dashboard |
+| `ANTHROPIC_TIMEOUT_SECONDS` | No | `30` | Per-request timeout for the Anthropic SDK (failover owns retries) |
+| `ANTHROPIC_MAX_RETRIES` | No | `0` | SDK-internal retries; kept at 0 so the circuit breaker governs retry policy |
 | `CHEAP_MODEL` | No | `claude-haiku-4-5-20251001` | Model used for short prompts (< 500 tokens) |
 | `EXPENSIVE_MODEL` | No | `claude-sonnet-4-5-20250929` | Model used for long prompts (≥ 500 tokens) |
 | `RATE_LIMIT_REQUESTS_PER_MIN` | No | `100` | Max requests per client per minute |

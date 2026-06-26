@@ -143,6 +143,25 @@ def test_half_open_success_closes_circuit(virtual_clock):
     assert snap.failures_in_window == 0
 
 
+def test_half_open_admits_only_a_single_canary(virtual_clock):
+    """Regression: in HALF_OPEN exactly ONE caller may probe; concurrent callers
+    must be denied so we don't stampede a possibly-still-down provider."""
+    for _ in range(CB_FAILURE_THRESHOLD):
+        cb.record_failure(TARGET, status_code=503)
+    virtual_clock[0] += (CB_COOLDOWN_SECONDS + 1) * 1000
+
+    allowed1, snap1 = cb.allow_request(TARGET)  # promotes OPEN → HALF_OPEN (canary)
+    allowed2, _ = cb.allow_request(TARGET)      # second caller, same window
+
+    assert allowed1 is True
+    assert snap1.state == CircuitState.HALF_OPEN
+    assert allowed2 is False, "only one canary should be admitted in HALF_OPEN"
+
+    # Canary succeeds → circuit closes and the slot is released for next time.
+    cb.record_success(TARGET)
+    assert cb.get_snapshot(TARGET).state == CircuitState.CLOSED
+
+
 def test_half_open_failure_reopens_circuit_with_fresh_cooldown(virtual_clock):
     """Failed canary re-opens with a fresh cooldown — opened_at_ms should advance."""
     for _ in range(CB_FAILURE_THRESHOLD):

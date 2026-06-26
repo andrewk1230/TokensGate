@@ -102,6 +102,41 @@ def _trip_counter_key(target: str) -> str:
     return f"cb:totals:{target}:trips"
 
 
+def _probe_key(target: str) -> str:
+    return f"cb:probe:{target}"
+
+
+def _try_acquire_probe(target: str) -> bool:
+    """Claim the single HALF_OPEN canary slot atomically.
+
+    Returns True for exactly one caller while the slot is free; everyone else
+    gets False and must fall back. The slot carries a TTL so a canary that
+    crashes before recording an outcome can't wedge the breaker shut forever.
+    Fail-open (True) if Redis is unreachable.
+    """
+    if not redis_client:
+        return True
+    try:
+        got = redis_client.set(
+            _probe_key(target),
+            "1",
+            nx=True,
+            ex=max(1, CB_COOLDOWN_SECONDS),
+        )
+        return bool(got)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _release_probe(target: str) -> None:
+    if not redis_client:
+        return
+    try:
+        redis_client.delete(_probe_key(target))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _read_state(target: str) -> CircuitState:
     if not redis_client:
         return CircuitState.CLOSED
@@ -165,9 +200,12 @@ def allow_request(target: str) -> Tuple[bool, BreakerSnapshot]:
         return True, _snapshot(target, state)
 
     if state == CircuitState.HALF_OPEN:
-        # Half-open: any caller through here is the canary. Whether they
-        # call record_success or record_failure decides the next state.
-        return True, _snapshot(target, state)
+        # Half-open: admit ONLY the single caller that holds the canary slot.
+        # Concurrent callers fall back so we don't stampede a provider that may
+        # still be down (and, for Anthropic, burn money on likely-failing calls).
+        if _try_acquire_probe(target):
+            return True, _snapshot(target, state)
+        return False, _snapshot(target, state)
 
     # state == OPEN
     try:
@@ -181,7 +219,11 @@ def allow_request(target: str) -> Tuple[bool, BreakerSnapshot]:
     ) - _now_ms()
 
     if cooldown_remaining_ms <= 0:
-        # Cooldown elapsed → promote to HALF_OPEN, allow the canary.
+        # Cooldown elapsed → exactly one caller claims the canary slot and
+        # promotes the breaker to HALF_OPEN. Losers of the race stay blocked
+        # until the canary's outcome is recorded.
+        if not _try_acquire_probe(target):
+            return False, _snapshot(target, CircuitState.OPEN, cooldown_remaining_ms=0)
         try:
             redis_client.set(_state_key(target), CircuitState.HALF_OPEN.value)
         except Exception:  # noqa: BLE001
@@ -236,6 +278,7 @@ def record_failure(target: str, status_code: Optional[int] = None) -> BreakerSna
             redis_client.incr(_trip_counter_key(target))
         except Exception:  # noqa: BLE001
             pass
+        _release_probe(target)  # free the slot for the next cooldown's canary
         logger.warning(
             "CB %s: HALF_OPEN canary failed (status=%s) → OPEN",
             target, status_code,
@@ -277,6 +320,7 @@ def record_success(target: str) -> BreakerSnapshot:
             redis_client.delete(_opened_key(target))
         except Exception:  # noqa: BLE001
             pass
+        _release_probe(target)
         logger.info("CB %s: HALF_OPEN canary OK → CLOSED", target)
         return BreakerSnapshot(target, CircuitState.CLOSED, 0, None, 0)
 
@@ -319,6 +363,7 @@ def reset(target: str) -> None:
             _state_key(target),
             _opened_key(target),
             _trip_counter_key(target),
+            _probe_key(target),
         )
     except Exception:  # noqa: BLE001
         pass

@@ -47,8 +47,8 @@ def test_ollama_provider_happy_path(monkeypatch):
             },
         )
 
-    monkeypatch.setattr(prov.requests, "post", fake_post)
     op = prov.OllamaProvider(base_url="http://fake", model="llama-x", timeout_s=5)
+    monkeypatch.setattr(op._session, "post", fake_post)
 
     result = op.generate([Message(role="user", content="hi")], max_tokens=64, temperature=0.5)
     assert result.text == "hello from llama"
@@ -59,8 +59,8 @@ def test_ollama_provider_happy_path(monkeypatch):
 
 
 def test_ollama_provider_500_is_retryable(monkeypatch):
-    monkeypatch.setattr(prov.requests, "post", lambda *a, **kw: _FakeOllamaResponse(503))
     op = prov.OllamaProvider(base_url="http://fake")
+    monkeypatch.setattr(op._session, "post", lambda *a, **kw: _FakeOllamaResponse(503))
     with pytest.raises(prov.ProviderError) as ex:
         op.generate([Message(role="user", content="hi")])
     assert ex.value.is_retryable
@@ -68,8 +68,8 @@ def test_ollama_provider_500_is_retryable(monkeypatch):
 
 
 def test_ollama_provider_400_is_not_retryable(monkeypatch):
-    monkeypatch.setattr(prov.requests, "post", lambda *a, **kw: _FakeOllamaResponse(400, text="bad"))
     op = prov.OllamaProvider(base_url="http://fake")
+    monkeypatch.setattr(op._session, "post", lambda *a, **kw: _FakeOllamaResponse(400, text="bad"))
     with pytest.raises(prov.ProviderError) as ex:
         op.generate([Message(role="user", content="hi")])
     assert ex.value.is_retryable is False
@@ -79,8 +79,8 @@ def test_ollama_provider_400_is_not_retryable(monkeypatch):
 def test_ollama_provider_timeout_is_retryable(monkeypatch):
     def boom(*a, **kw):
         raise requests.Timeout("boom")
-    monkeypatch.setattr(prov.requests, "post", boom)
     op = prov.OllamaProvider(base_url="http://fake")
+    monkeypatch.setattr(op._session, "post", boom)
     with pytest.raises(prov.ProviderError) as ex:
         op.generate([Message(role="user", content="hi")])
     assert ex.value.is_retryable

@@ -164,7 +164,12 @@ class AnthropicProvider:
         except Exception as exc:  # noqa: BLE001
             raise _classify_anthropic_error(exc) from exc
 
-        text = resp.content[0].text if resp.content else ""
+        # Concatenate text across blocks and tolerate non-text blocks
+        # (tool_use, thinking, future types) without raising AttributeError —
+        # a raw error here would bypass failover + circuit-breaker accounting.
+        text = "".join(
+            getattr(block, "text", "") or "" for block in (resp.content or [])
+        )
         return CompletionResult(
             text=text,
             input_tokens=int(getattr(resp.usage, "input_tokens", 0)),
@@ -191,6 +196,9 @@ class OllamaProvider:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
+        # Reuse one connection pool across fallback calls (keep-alive) instead
+        # of paying TCP/TLS setup on every request.
+        self._session = requests.Session()
 
     def generate(
         self,
@@ -205,7 +213,7 @@ class OllamaProvider:
 
         start = time.time()
         try:
-            resp = requests.post(
+            resp = self._session.post(
                 f"{self.base_url}/api/chat",
                 json={
                     "model": ollama_model,
